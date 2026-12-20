@@ -38,3 +38,5 @@ python3 invoices.py claim demo-001
 - 按订单号调用 check。仅当 SDK 判定已付且累计到账增量精确匹配时，BSC 订单进入 ready。pending 可稍后重查，expired、review 或异常暂停发货并核查。
 - 在共享同一数据库的发货进程中调用 claim。仅首次成功领取返回 order 和 sku，可用于现有 ship.py 的同名参数。买家和人民币成交价从商户订单读取。null 不能发货。若领取后进程中断，先查已有发货记录再人工恢复。领取不代表交付完成。
 - 本插件不会运行 ship.py 或发送下载链接。上线前请单独处理下载服务、用户鉴权、发货日志和令牌的私有存储。
+
+安装或测试付款遇到问题？在 [Discord 客服频道](https://discord.gg/R2mCNM9GgT) 使用 `/ask` 提问。请勿公开密钥、付款链接或客户信息。
