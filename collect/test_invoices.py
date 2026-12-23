@@ -1,7 +1,13 @@
+import json
 import os
 import sqlite3
 import subprocess
+import sys
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Barrier
 from unittest.mock import Mock, patch
 from urllib.parse import quote
 
@@ -46,7 +52,123 @@ class Payments(unittest.TestCase):
         self.assertEqual(orders.check("order-1"), "test_paid")
         self.assertIsNone(orders.claim("order-1"))
         with self.assertRaises(ValueError):
+            orders.confirm("order-1", "PD-001", "fulfillment-001")
+        self.assertEqual(orders.unconfirmed(), [])
+        with self.assertRaises(ValueError):
             self.orders.check("order-1")
+
+    def test_claim_confirmation_is_recoverable_and_idempotent(self):
+        self.orders.create(*self.args)
+        self.orders.check("order-1")
+        with patch("invoices.time.time", return_value=100):
+            self.orders.claim("order-1")
+        restarted = Orders(self.db, "bsc", self.treasury, self.provider)
+        self.assertIsNone(restarted.claim("order-1"))
+        self.assertEqual(restarted.unconfirmed(), [
+            {"order": "order-1", "sku": "PD-001", "claimed_at": 100}
+        ])
+        with patch("invoices.time.time", return_value=200):
+            record = restarted.confirm("order-1", "PD-001", "fulfillment-001")
+        self.assertEqual(record["state"], "delivered")
+        self.assertEqual(record["claimed_at"], 100)
+        self.assertEqual(record["delivered_at"], 200)
+        self.assertNotIn("fulfillment-001", str(record))
+        self.assertEqual(self.orders.confirm("order-1", "PD-001", "fulfillment-001"), record)
+        self.assertEqual(self.orders.unconfirmed(), [])
+        self.assertEqual(self.orders.delivery("order-1"), record)
+        self.assertEqual(self.orders.check("order-1"), "delivered")
+        self.assertIsNone(self.orders.claim("order-1"))
+        with self.assertRaises(ValueError):
+            self.orders.confirm("order-1", "PD-001", "other-receipt")
+        self.assertEqual(self.orders.delivery("order-1"), record)
+
+    def test_wrong_receipt_merchant_or_unclaimed_order_cannot_confirm(self):
+        self.orders.create(*self.args)
+        args = ("order-1", "PD-001", "fulfillment-001")
+        with self.assertRaises(ValueError):
+            self.orders.confirm(*args)
+        self.orders.check("order-1")
+        with self.assertRaises(ValueError):
+            self.orders.confirm(*args)
+        self.orders.claim("order-1")
+        for sku, receipt in [("PD-002", "fulfillment-001"), ("PD-001", ""),
+                             ("PD-001", "https://merchant/receipt")]:
+            with self.assertRaises(ValueError):
+                self.orders.confirm("order-1", sku, receipt)
+        changed = Orders(self.db, "bsc", "new-treasury", self.provider)
+        with self.assertRaises(ValueError):
+            changed.confirm(*args)
+        self.assertEqual(changed.unconfirmed(), [])
+        self.assertEqual(self.orders.delivery("order-1")["state"], "claimed")
+
+    def test_receipt_can_confirm_only_one_order(self):
+        for ref in ("order-1", "order-2"):
+            self.patch.update(id=ref, address="0x" + ref[-1] * 40)
+            self.orders.create(ref, "PD-001", "1.25")
+            self.orders.check(ref)
+            self.orders.claim(ref)
+        self.orders.confirm("order-1", "PD-001", "fulfillment-001")
+        with self.assertRaises(ValueError):
+            self.orders.confirm("order-2", "PD-001", "fulfillment-001")
+        self.assertEqual(self.orders.check("order-2"), "claimed")
+
+    def test_legacy_claim_has_no_invented_timestamp(self):
+        self.orders.create(*self.args)
+        self.orders.check("order-1")
+        with self.db:
+            self.db.execute("UPDATE orders SET state='claimed'")
+            self.db.execute("DROP TABLE deliveries")
+        upgraded = Orders(self.db, "bsc", self.treasury, self.provider)
+        self.assertIsNone(upgraded.unconfirmed()[0]["claimed_at"])
+        self.assertIsNone(upgraded.claim("order-1"))
+        record = upgraded.confirm("order-1", "PD-001", "fulfillment-001")
+        self.assertIsNone(record["claimed_at"])
+        self.assertEqual(record["state"], "delivered")
+
+    def test_delivery_cli_reopens_same_private_ledger(self):
+        with TemporaryDirectory() as directory:
+            path = str(Path(directory) / "orders.sqlite")
+            self.orders.create(*self.args)
+            self.orders.check("order-1")
+            self.orders.claim("order-1")
+            db = sqlite3.connect(path)
+            try:
+                self.db.backup(db)
+            finally:
+                db.close()
+            env = dict(os.environ, COLLECT_DB=path, COLLECT_NETWORK="bsc",
+                       COLLECT_TREASURY=self.treasury)
+
+            def run(*args):
+                script = Path(__file__).with_name("invoices.py")
+                return json.loads(subprocess.check_output([sys.executable, script, *args], env=env))
+
+            self.assertEqual(run("unconfirmed")[0]["order"], "order-1")
+            record = run("confirm", "order-1", "--sku", "PD-001", "--receipt", "shipment-001")
+            self.assertEqual(record["state"], "delivered")
+            self.assertEqual(run("delivery", "order-1"), record)
+            self.assertEqual(run("unconfirmed"), [])
+            self.assertIsNone(run("claim", "order-1"))
+
+    def test_rollback_preserves_claim_when_confirmation_fails(self):
+        self.db.isolation_level = None
+        self.orders.create(*self.args)
+        self.orders.check("order-1")
+        self.db.execute("""CREATE TRIGGER abort_claim BEFORE INSERT ON deliveries
+            BEGIN SELECT RAISE(ABORT, 'failed'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.orders.claim("order-1")
+        self.assertEqual(self.orders.check("order-1"), "ready")
+        self.db.execute("DROP TRIGGER abort_claim")
+        self.orders.claim("order-1")
+        self.db.execute("""CREATE TRIGGER abort_confirmation BEFORE UPDATE ON orders
+            BEGIN SELECT RAISE(ABORT, 'failed'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.orders.confirm("order-1", "PD-001", "fulfillment-001")
+        record = self.orders.delivery("order-1")
+        self.assertEqual(record["state"], "claimed")
+        self.assertIsNone(record["receipt_digest"])
+        self.assertIsNone(record["delivered_at"])
 
     def test_retry_preserves_channel(self):
         self.provider.side_effect = TimeoutError
@@ -165,10 +287,6 @@ class Payments(unittest.TestCase):
         self.assertIn("Invalid channel", failure.exception.stderr)
 
     def test_concurrent_claims(self):
-        from concurrent.futures import ThreadPoolExecutor
-        from tempfile import TemporaryDirectory
-        from threading import Barrier
-
         barrier = Barrier(2)
         with TemporaryDirectory() as directory:
             filename = directory + "/store.sqlite"
@@ -189,3 +307,18 @@ class Payments(unittest.TestCase):
 
             with ThreadPoolExecutor(2) as workers:
                 self.assertEqual(sum(bool(item) for item in workers.map(claim, range(2))), 1)
+
+            def confirm(index):
+                connection = sqlite3.connect(filename)
+                try:
+                    worker = Orders(connection, "bsc", self.treasury, self.provider)
+                    barrier.wait(timeout=5)
+                    return worker.confirm("order-1", "PD-001", f"fulfillment-{index}")
+                except ValueError as error:
+                    self.assertIn("Already confirmed", str(error))
+                    return None
+                finally:
+                    connection.close()
+
+            with ThreadPoolExecutor(2) as workers:
+                self.assertEqual(sum(bool(item) for item in workers.map(confirm, range(2))), 1)
