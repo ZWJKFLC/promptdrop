@@ -64,21 +64,29 @@ class Orders:
             raise ValueError("Unknown SKU")
         units(amount)
         with self.db:
-            self.db.execute("""INSERT INTO orders(ref,sku,amount,network,treasury,channel)
+            inserted = self.db.execute("""INSERT INTO orders(ref,sku,amount,network,treasury,channel)
                 VALUES(?,?,?,?,?,?) ON CONFLICT(ref) DO NOTHING""",
                 (ref, sku, amount, self.network, self.treasury, secrets.token_hex(16)))
         row = self.load(ref)
         if (row["sku"], row["amount"]) != (sku, amount) or row["state"] != "pending":
             raise ValueError("Conflicting or completed order")
+        recheck = True
         if not row["invoice"]:
             request = dict(channel=row["channel"], amount=amount)
             invoice = self.provider("createOrder", self.network, self.treasury, request)
             self.validate(row, invoice)
             with self.db:
-                self.db.execute("""UPDATE orders SET invoice=?, provider_id=?, address=?
+                saved = self.db.execute("""UPDATE orders SET invoice=?, provider_id=?, address=?
                     WHERE ref=? AND invoice IS NULL""",
                     (json.dumps(invoice), invoice["id"], invoice["address"].lower(), ref))
-        invoice = json.loads(self.load(ref)["invoice"])
+                recheck = inserted.rowcount != 1 or saved.rowcount != 1
+        if recheck:
+            self.check(ref)
+        row = self.load(ref)
+        if row["state"] != "pending":
+            raise ValueError("Payment on hold or completed. Do not send again")
+        invoice = json.loads(row["invoice"])
+        self.validate(row, invoice)
         if invoice["expiresAt"] <= time.time() * 1000:
             raise ValueError("Expired invoice")
         return {k: invoice[k] for k in ("chainId", "symbol", "amount", "address", "expiresAt")}
@@ -97,20 +105,33 @@ class Orders:
 
     def check(self, ref):
         row = self.load(ref)
-        if row["state"] != "pending":
+        if row["state"] not in ("pending", "confirming"):
             return row["state"]
         if not row["invoice"]:
             raise ValueError("Retry invoice creation with the original quote")
         invoice = json.loads(row["invoice"])
         self.validate(row, invoice)
         result = self.provider("checkOrder", self.network, self.treasury, invoice)
-        if result["status"] != "paid" or result["paid"] is not True:
-            return result["status"] if result["status"] in ("pending", "expired") else "review"
-        if result["received"] != str(int(invoice["baseline"]) + int(invoice["due"])):
-            return "review"
-        state = "ready" if self.network == "bsc" else "test_paid"
+        expired = invoice["expiresAt"] <= time.time() * 1000
+        status = result["status"]
+        empty = (result.get("paymentObserved") is False
+                 and result.get("received") == invoice["baseline"]
+                 and result["paid"] is False)
+        if (not expired and status == "paid" and result["paid"] is True
+                and result.get("received") == str(int(invoice["baseline"]) + int(invoice["due"]))):
+            state = "ready" if self.network == "bsc" else "test_paid"
+        elif status == "expired" or expired:
+            state = "expired" if empty else "review"
+        elif status in ("pending", "confirming") and result["paid"] is False:
+            if empty and status == "pending":
+                return self.load(ref)["state"]
+            state = "confirming"
+        else:
+            state = "review"
         with self.db:
-            self.db.execute("UPDATE orders SET state=? WHERE ref=? AND state='pending'", (state, ref))
+            self.db.execute("""UPDATE orders SET state=CASE
+                    WHEN state='confirming' AND ?='expired' THEN 'review' ELSE ? END
+                WHERE ref=? AND state IN ('pending','confirming')""", (state, state, ref))
         return self.load(ref)["state"]
 
     def claim(self, ref):
